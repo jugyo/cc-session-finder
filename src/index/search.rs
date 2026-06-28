@@ -232,6 +232,39 @@ fn attach_latest_message_snippets(conn: &Connection, hits: &mut [Hit]) -> Result
     Ok(())
 }
 
+/// The most recent human-visible messages of a session, newest first, capped to
+/// `limit`. Used by the TUI detail pane to show the last conversation.
+pub fn recent_messages(
+    conn: &Connection,
+    session_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT role, text
+         FROM messages
+         WHERE session_id = ?1
+           AND role IN ('user', 'assistant')
+           AND trim(text) != ''
+         ORDER BY turn_index DESC, id DESC",
+    )?;
+
+    let mut rows = stmt.query(params![session_id])?;
+    let mut messages = Vec::new();
+    while let Some(r) = rows.next()? {
+        let role = r.get::<_, String>(0)?;
+        let text = r.get::<_, String>(1)?;
+        if !crate::session::is_human_visible_text(&text) {
+            continue;
+        }
+        messages.push((role, text));
+        if messages.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(messages)
+}
+
 /// FTS5 text search using trigram tokens. The query is matched as a
 /// prefix-allowing phrase.
 pub fn text_search(
@@ -861,6 +894,33 @@ mod tests {
 
         assert_eq!(hit.snippet.as_deref(), Some("visible assistant text"));
         assert_eq!(hit.snippet_role.as_deref(), Some("assistant"));
+    }
+
+    #[test]
+    fn recent_messages_returns_newest_first_human_visible_capped() {
+        let conn = open_indexed_db();
+        insert_session(&conn, "s1", "/repo/current", Some("title"), None);
+        insert_message(&conn, "s1", 0, "user", "oldest visible");
+        insert_message(&conn, "s1", 1, "assistant", "middle visible");
+        insert_message(&conn, "s1", 2, "tool", "tool output ignored");
+        insert_message(
+            &conn,
+            "s1",
+            3,
+            "user",
+            "<task-notification><task-id>x</task-id></task-notification>",
+        );
+        insert_message(&conn, "s1", 4, "assistant", "newest visible");
+
+        let messages = recent_messages(&conn, "s1", 2).unwrap();
+
+        assert_eq!(
+            messages,
+            vec![
+                ("assistant".to_string(), "newest visible".to_string()),
+                ("assistant".to_string(), "middle visible".to_string()),
+            ]
+        );
     }
 
     #[test]

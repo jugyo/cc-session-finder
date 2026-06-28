@@ -22,10 +22,21 @@ use crate::index::search::Hit;
 use super::input::QueryEditor;
 use super::view;
 
+/// The recent conversation of the currently selected session, shown in the
+/// detail pane. `messages` is newest-first.
+pub struct SessionDetail {
+    pub session_id: String,
+    pub messages: Vec<(String, String)>,
+}
+
+/// Number of recent messages loaded for the detail pane.
+const DETAIL_MESSAGE_LIMIT: usize = 8;
+
 pub struct AppState {
     pub editor: QueryEditor,
     pub results: Vec<Hit>,
     pub selected: usize,
+    pub detail: Option<SessionDetail>,
     pub cwd: Option<std::path::PathBuf>,
     pub last_query_at: Option<Instant>,
     pub explain: bool,
@@ -37,6 +48,7 @@ impl AppState {
             editor: QueryEditor::with_initial(String::new()),
             results: Vec::new(),
             selected: 0,
+            detail: None,
             cwd: std::env::current_dir().ok(),
             last_query_at: None,
             explain,
@@ -91,6 +103,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, explain: bool) ->
 
     // Initial query: list newest (using whatever is already in the DB).
     refresh_results(&conn, &mut state)?;
+    refresh_detail(&conn, &mut state)?;
 
     let mut spinner_tick: usize = 0;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
@@ -131,6 +144,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, explain: bool) ->
         }
 
         refresh_pending_query_if_ready(&conn, &mut state, &mut pending_query)?;
+        refresh_detail(&conn, &mut state)?;
     }
 }
 
@@ -307,6 +321,30 @@ fn refresh_results(conn: &rusqlite::Connection, state: &mut AppState) -> Result<
     Ok(())
 }
 
+/// Load the detail pane content for the currently selected session, reloading
+/// only when the selection points at a different session than the one cached.
+fn refresh_detail(conn: &rusqlite::Connection, state: &mut AppState) -> Result<()> {
+    let selected_id = state.results.get(state.selected).map(|h| &h.session_id);
+    match selected_id {
+        None => state.detail = None,
+        Some(id) => {
+            let already_loaded = state
+                .detail
+                .as_ref()
+                .is_some_and(|detail| &detail.session_id == id);
+            if !already_loaded {
+                let id = id.clone();
+                let messages = index::search::recent_messages(conn, &id, DETAIL_MESSAGE_LIMIT)?;
+                state.detail = Some(SessionDetail {
+                    session_id: id,
+                    messages,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn refresh_pending_query_if_ready(
     conn: &rusqlite::Connection,
     state: &mut AppState,
@@ -355,6 +393,69 @@ mod tests {
         assert_eq!(pending_query, None);
         assert_eq!(state.editor.query(), "abcd");
         assert_eq!(state.editor.cursor_col(), cursor_col);
+    }
+
+    fn insert_session(conn: &rusqlite::Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO sessions (session_id, cwd, mtime, size, file_path)
+             VALUES (?1, '/repo/current', 0, 0, '/f')",
+            rusqlite::params![id],
+        )
+        .expect("insert session");
+    }
+
+    fn insert_message(conn: &rusqlite::Connection, id: &str, turn: i64, role: &str, text: &str) {
+        conn.execute(
+            "INSERT INTO messages (session_id, turn_index, role, text)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, turn, role, text],
+        )
+        .expect("insert message");
+    }
+
+    #[test]
+    fn refresh_detail_loads_and_updates_on_selection_change() {
+        let conn = open_indexed_db();
+        insert_session(&conn, "s1");
+        insert_message(&conn, "s1", 0, "user", "hello from s1");
+        insert_session(&conn, "s2");
+        insert_message(&conn, "s2", 0, "assistant", "reply from s2");
+
+        let mut state = AppState::new(false);
+        refresh_results(&conn, &mut state).unwrap();
+        // Newest first by mtime then session_id; both mtime 0 so s1 sorts first.
+        state.selected = 0;
+        refresh_detail(&conn, &mut state).unwrap();
+        let detail = state.detail.as_ref().expect("detail loaded");
+        assert_eq!(detail.session_id, "s1");
+        assert_eq!(
+            detail.messages,
+            vec![("user".to_string(), "hello from s1".to_string())]
+        );
+
+        // Moving the cursor reloads the detail for the new session.
+        state.selected = 1;
+        refresh_detail(&conn, &mut state).unwrap();
+        let detail = state.detail.as_ref().expect("detail reloaded");
+        assert_eq!(detail.session_id, "s2");
+        assert_eq!(
+            detail.messages,
+            vec![("assistant".to_string(), "reply from s2".to_string())]
+        );
+    }
+
+    #[test]
+    fn refresh_detail_clears_when_no_results() {
+        let conn = open_indexed_db();
+        let mut state = AppState::new(false);
+        state.detail = Some(SessionDetail {
+            session_id: "stale".to_string(),
+            messages: vec![("user".to_string(), "stale".to_string())],
+        });
+
+        refresh_detail(&conn, &mut state).unwrap();
+
+        assert!(state.detail.is_none());
     }
 
     #[test]
