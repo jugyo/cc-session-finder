@@ -22,15 +22,16 @@ use crate::index::search::Hit;
 use super::input::QueryEditor;
 use super::view;
 
-/// The recent conversation of the currently selected session, shown in the
-/// detail pane. `messages` is newest-first.
+/// The last human-visible message of the currently selected session, shown in
+/// the detail pane. `messages` is newest-first.
 pub struct SessionDetail {
     pub session_id: String,
     pub messages: Vec<(String, String)>,
 }
 
-/// Number of recent messages loaded for the detail pane.
-const DETAIL_MESSAGE_LIMIT: usize = 8;
+/// Number of recent messages loaded for the detail pane. Defaults to the single
+/// last message (usually the assistant's final response).
+const DETAIL_MESSAGE_LIMIT: usize = 1;
 
 pub struct AppState {
     pub editor: QueryEditor,
@@ -418,6 +419,7 @@ mod tests {
         let conn = open_indexed_db();
         insert_session(&conn, "s1");
         insert_message(&conn, "s1", 0, "user", "hello from s1");
+        insert_message(&conn, "s1", 1, "assistant", "last reply from s1");
         insert_session(&conn, "s2");
         insert_message(&conn, "s2", 0, "assistant", "reply from s2");
 
@@ -428,9 +430,10 @@ mod tests {
         refresh_detail(&conn, &mut state).unwrap();
         let detail = state.detail.as_ref().expect("detail loaded");
         assert_eq!(detail.session_id, "s1");
+        // The detail pane shows only the single last message by default.
         assert_eq!(
             detail.messages,
-            vec![("user".to_string(), "hello from s1".to_string())]
+            vec![("assistant".to_string(), "last reply from s1".to_string())]
         );
 
         // Moving the cursor reloads the detail for the new session.
