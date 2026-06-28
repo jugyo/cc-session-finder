@@ -42,6 +42,8 @@ pub fn draw(f: &mut Frame, state: &AppState, tick: usize) {
     draw_status_bar(f, chunks[2], state, tick);
 }
 
+const DETAIL_HEADING: &str = "Last message";
+
 fn draw_detail(f: &mut Frame, area: Rect, state: &AppState) {
     let block = Block::default()
         .borders(Borders::LEFT)
@@ -50,6 +52,26 @@ fn draw_detail(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(block, area);
 
     if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // heading
+            Constraint::Min(0),    // message body
+        ])
+        .split(inner);
+
+    let heading = Paragraph::new(Line::from(Span::styled(
+        DETAIL_HEADING,
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    )));
+    f.render_widget(heading, rows[0]);
+
+    if rows[1].height == 0 {
         return;
     }
 
@@ -62,7 +84,7 @@ fn draw_detail(f: &mut Frame, area: Rect, state: &AppState) {
     };
 
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    f.render_widget(paragraph, inner);
+    f.render_widget(paragraph, rows[1]);
 }
 
 /// Build the detail pane lines from newest-first messages: each message is a
@@ -737,11 +759,76 @@ mod tests {
         }
         println!("{rendered}");
 
-        // The list (left pane) shows the title; the detail (right pane) shows the
-        // selected session's recent message and its role header.
+        // The list (left pane) shows the title; the detail (right pane) shows its
+        // heading, the selected session's recent message, and its role header.
         assert!(rendered.contains("My Session"), "{rendered}");
+        assert!(rendered.contains("Last message"), "{rendered}");
         assert!(rendered.contains("user"), "{rendered}");
         assert!(rendered.contains("hello detail"), "{rendered}");
+    }
+
+    fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, state, 0)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buffer.area().height {
+            for x in 0..buffer.area().width {
+                rendered.push_str(buffer[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        rendered
+    }
+
+    #[test]
+    fn detail_heading_persists_with_no_messages() {
+        use crate::tui::input::QueryEditor;
+
+        let state = AppState {
+            editor: QueryEditor::with_initial(String::new()),
+            results: vec![],
+            selected: 0,
+            detail: None,
+            cwd: None,
+            last_query_at: None,
+            explain: false,
+        };
+
+        let rendered = render_to_string(&state, 80, 12);
+        assert!(rendered.contains("Last message"), "{rendered}");
+        assert!(rendered.contains("no messages"), "{rendered}");
+    }
+
+    #[test]
+    fn detail_pane_renders_without_panic_at_narrow_width() {
+        use crate::tui::app::SessionDetail;
+        use crate::tui::input::QueryEditor;
+
+        let state = AppState {
+            editor: QueryEditor::with_initial(String::new()),
+            results: vec![],
+            selected: 0,
+            detail: Some(SessionDetail {
+                session_id: "s1".to_string(),
+                messages: vec![("user".to_string(), "a fairly long message body".to_string())],
+            }),
+            cwd: None,
+            last_query_at: None,
+            explain: false,
+        };
+
+        // Exercise a range of small terminal sizes; none should panic.
+        for width in 1..=10 {
+            for height in 1..=6 {
+                let _ = render_to_string(&state, width, height);
+            }
+        }
     }
 
     #[test]
