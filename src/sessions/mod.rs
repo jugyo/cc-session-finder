@@ -437,7 +437,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>> {
 
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_value(pair[0]).context("hex input contains invalid digit")?;
         let lo = hex_value(pair[1]).context("hex input contains invalid digit")?;
         out.push((hi << 4) | lo);
