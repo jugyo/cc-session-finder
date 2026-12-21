@@ -3,7 +3,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -28,9 +28,112 @@ pub fn draw(f: &mut Frame, state: &AppState, tick: usize) {
         ])
         .split(area);
 
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(60), // result list
+            Constraint::Percentage(40), // detail of selected session
+        ])
+        .split(chunks[1]);
+
     draw_query_box(f, chunks[0], state);
-    draw_results(f, chunks[1], state);
+    draw_results(f, panes[0], state);
+    draw_detail(f, panes[1], state);
     draw_status_bar(f, chunks[2], state, tick);
+}
+
+const DETAIL_HEADING: &str = "Last message";
+
+fn draw_detail(f: &mut Frame, area: Rect, state: &AppState) {
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // heading
+            Constraint::Min(0),    // message body
+        ])
+        .split(inner);
+
+    let heading = Paragraph::new(Line::from(Span::styled(
+        DETAIL_HEADING,
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    )));
+    f.render_widget(heading, rows[0]);
+
+    if rows[1].height == 0 {
+        return;
+    }
+
+    let lines = match state.detail.as_ref() {
+        Some(detail) if !detail.messages.is_empty() => detail_lines(&detail.messages),
+        _ => vec![Line::from(Span::styled(
+            "no messages",
+            Style::default().fg(Color::DarkGray),
+        ))],
+    };
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    f.render_widget(paragraph, rows[1]);
+}
+
+/// Build the detail pane lines from newest-first messages: each message is a
+/// styled role header followed by its body (line breaks preserved; wrapping is
+/// left to the [`Paragraph`]).
+fn detail_lines(messages: &[(String, String)]) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (index, (role, text)) in messages.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::from(Span::raw("")));
+        }
+        let (label, color) = detail_role_style(role);
+        lines.push(Line::from(Span::styled(
+            label,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )));
+        for body_line in text.split('\n') {
+            lines.push(Line::from(Span::styled(
+                sanitize_detail_line(body_line),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+    }
+    lines
+}
+
+/// Strip control characters from untrusted session text before it reaches the
+/// terminal. Session bodies can carry tool output / pasted data, so a raw ESC,
+/// BEL, or CR would otherwise be written to the real terminal (cursor moves,
+/// screen spoofing, OSC title / clipboard writes). Newlines are already handled
+/// by the caller's split; carriage returns are dropped (CRLF bodies would else
+/// show a trailing marker per line), tabs become spaces, other controls U+FFFD.
+fn sanitize_detail_line(line: &str) -> String {
+    line.chars()
+        .filter_map(|ch| match ch {
+            '\r' => None,
+            '\t' => Some(' '),
+            c if c.is_control() => Some('\u{FFFD}'),
+            c => Some(c),
+        })
+        .collect()
+}
+
+fn detail_role_style(role: &str) -> (String, Color) {
+    match role {
+        "user" => ("user".to_string(), Color::Cyan),
+        "assistant" => ("assistant".to_string(), Color::Magenta),
+        other => (other.to_string(), Color::DarkGray),
+    }
 }
 
 fn draw_query_box(f: &mut Frame, area: Rect, state: &AppState) {
@@ -616,6 +719,158 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn draw_splits_results_and_detail_panes() {
+        use crate::tui::app::SessionDetail;
+        use crate::tui::input::QueryEditor;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut hit = hit_with_scores(Scores::default());
+        hit.session_id = "s1".to_string();
+        hit.ai_title = Some("My Session".to_string());
+
+        let state = AppState {
+            editor: QueryEditor::with_initial(String::new()),
+            results: vec![hit],
+            selected: 0,
+            detail: Some(SessionDetail {
+                session_id: "s1".to_string(),
+                messages: vec![("user".to_string(), "hello detail".to_string())],
+            }),
+            cwd: None,
+            last_query_at: None,
+            explain: false,
+        };
+
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &state, 0)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buffer.area().height {
+            for x in 0..buffer.area().width {
+                rendered.push_str(buffer[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        println!("{rendered}");
+
+        // The list (left pane) shows the title; the detail (right pane) shows its
+        // heading, the selected session's recent message, and its role header.
+        assert!(rendered.contains("My Session"), "{rendered}");
+        assert!(rendered.contains("Last message"), "{rendered}");
+        assert!(rendered.contains("user"), "{rendered}");
+        assert!(rendered.contains("hello detail"), "{rendered}");
+    }
+
+    fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, state, 0)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buffer.area().height {
+            for x in 0..buffer.area().width {
+                rendered.push_str(buffer[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        rendered
+    }
+
+    #[test]
+    fn detail_heading_persists_with_no_messages() {
+        use crate::tui::input::QueryEditor;
+
+        let state = AppState {
+            editor: QueryEditor::with_initial(String::new()),
+            results: vec![],
+            selected: 0,
+            detail: None,
+            cwd: None,
+            last_query_at: None,
+            explain: false,
+        };
+
+        let rendered = render_to_string(&state, 80, 12);
+        assert!(rendered.contains("Last message"), "{rendered}");
+        assert!(rendered.contains("no messages"), "{rendered}");
+    }
+
+    #[test]
+    fn detail_pane_renders_without_panic_at_narrow_width() {
+        use crate::tui::app::SessionDetail;
+        use crate::tui::input::QueryEditor;
+
+        let state = AppState {
+            editor: QueryEditor::with_initial(String::new()),
+            results: vec![],
+            selected: 0,
+            detail: Some(SessionDetail {
+                session_id: "s1".to_string(),
+                messages: vec![("user".to_string(), "a fairly long message body".to_string())],
+            }),
+            cwd: None,
+            last_query_at: None,
+            explain: false,
+        };
+
+        // Exercise a range of small terminal sizes; none should panic.
+        for width in 1..=10 {
+            for height in 1..=6 {
+                let _ = render_to_string(&state, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn detail_lines_render_role_headers_and_bodies() {
+        let messages = vec![
+            (
+                "assistant".to_string(),
+                "first line\nsecond line".to_string(),
+            ),
+            ("user".to_string(), "a question".to_string()),
+        ];
+
+        let lines = detail_lines(&messages);
+
+        assert_eq!(line_text(&lines[0]), "assistant");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Magenta));
+        assert_eq!(line_text(&lines[1]), "first line");
+        assert_eq!(line_text(&lines[2]), "second line");
+        // Blank separator before the next message header.
+        assert_eq!(line_text(&lines[3]), "");
+        assert_eq!(line_text(&lines[4]), "user");
+        assert_eq!(lines[4].spans[0].style.fg, Some(Color::Cyan));
+        assert_eq!(line_text(&lines[5]), "a question");
+    }
+
+    #[test]
+    fn detail_lines_sanitize_control_sequences_from_untrusted_text() {
+        let messages = vec![(
+            "user".to_string(),
+            "before\x1b[31m\x07red\rover\tafter".to_string(),
+        )];
+
+        let lines = detail_lines(&messages);
+
+        let body = line_text(&lines[1]);
+        assert!(!body.contains('\x1b'), "{body:?}");
+        assert!(!body.contains('\x07'), "{body:?}");
+        assert!(!body.contains('\r'), "{body:?}");
+        // Tabs become spaces; other controls become the replacement character.
+        assert!(body.contains("before"), "{body:?}");
+        assert!(body.contains("over after"), "{body:?}");
+        assert!(body.contains('\u{FFFD}'), "{body:?}");
     }
 
     #[test]

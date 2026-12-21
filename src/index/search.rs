@@ -232,6 +232,39 @@ fn attach_latest_message_snippets(conn: &Connection, hits: &mut [Hit]) -> Result
     Ok(())
 }
 
+/// The most recent human-visible messages of a session, newest first, capped to
+/// `limit`. Used by the TUI detail pane to show the last conversation.
+pub fn recent_messages(
+    conn: &Connection,
+    session_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT role, text
+         FROM messages
+         WHERE session_id = ?1
+           AND role IN ('user', 'assistant')
+           AND trim(text) != ''
+         ORDER BY turn_index DESC, id DESC",
+    )?;
+
+    let mut rows = stmt.query(params![session_id])?;
+    let mut messages = Vec::new();
+    while let Some(r) = rows.next()? {
+        let role = r.get::<_, String>(0)?;
+        let text = r.get::<_, String>(1)?;
+        if !crate::session::is_human_visible_text(&text) {
+            continue;
+        }
+        messages.push((role, text));
+        if messages.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(messages)
+}
+
 /// FTS5 text search using trigram tokens. The query is matched as a
 /// prefix-allowing phrase.
 pub fn text_search(
@@ -277,7 +310,9 @@ pub fn text_search_with_time_range_paged(
         hits_by_id.insert(hit.session_id.clone(), hit);
     }
 
+    let mut message_ids: HashMap<String, i64> = HashMap::new();
     for message_hit in message_hits(conn, &q, cwd_s.as_deref(), cwd_only, time_range)? {
+        message_ids.insert(message_hit.hit.session_id.clone(), message_hit.message_id);
         let entry = hits_by_id
             .entry(message_hit.hit.session_id.clone())
             .or_insert_with(|| {
@@ -304,7 +339,10 @@ pub fn text_search_with_time_range_paged(
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
 
-    Ok(hits.into_iter().skip(offset).take(limit).collect())
+    let mut hits: Vec<Hit> = hits.into_iter().skip(offset).take(limit).collect();
+    attach_message_snippets(conn, &q, &mut hits, &message_ids)?;
+
+    Ok(hits)
 }
 
 fn metadata_hits(
@@ -384,6 +422,9 @@ fn metadata_hits(
 struct MessageHit {
     hit: Hit,
     bm25_rank: f64,
+    /// `messages.id` of the best-ranked matching message; the snippet is built
+    /// from it once the result page is known.
+    message_id: i64,
     match_count: u32,
     recency: f64,
     freshness_boost: f64,
@@ -396,77 +437,94 @@ fn message_hits(
     cwd_only: bool,
     time_range: TimeRange,
 ) -> Result<Vec<MessageHit>> {
-    let mut sql = "WITH scored AS (
-             SELECT s.session_id, s.ai_title, s.cwd, s.mtime, s.msg_count, s.first_prompt,
-                    s.file_path, s.git_branch, s.pr_number, s.pr_url, s.pr_repo,
-                    s.tokens_input, s.tokens_output, s.tokens_cache_read, s.tokens_cache_create,
-                    s.agent, s.native_session_id, s.source_group, s.model, s.models_json,
-                    s.tool_call_count, s.tool_error_count, s.thinking_tokens, s.wall_clock_ms,
-                    s.archived_at,
-                    bm25(messages_fts) AS rank,
-                    m.role,
-                    m.turn_index,
-                    snippet(messages_fts, 0, '', '', ' ... ', 64) AS snippet,
-                    ccsf_recency_score(s.mtime) AS recency
+    let mut sql = "WITH matches AS MATERIALIZED (
+             SELECT messages_fts.rowid AS message_id, bm25(messages_fts) AS rank
              FROM messages_fts
-             JOIN messages m ON m.id = messages_fts.rowid
-             JOIN sessions s ON s.session_id = m.session_id
-             WHERE messages_fts MATCH ?"
+             WHERE messages_fts MATCH ?
+         ),
+         joined AS (
+             SELECT m.session_id AS session_id, m.role AS role, m.turn_index AS turn_index,
+                    matches.message_id AS message_id, matches.rank AS rank
+             FROM matches JOIN messages m ON m.id = matches.message_id
+         ),
+         best AS (
+             SELECT session_id, role, message_id, rank,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY session_id
+                        ORDER BY rank ASC, turn_index ASC, message_id ASC
+                    ) AS row_num,
+                    COUNT(*) OVER (PARTITION BY session_id) AS match_count
+             FROM joined
+         )
+         SELECT s.session_id, s.ai_title, s.cwd, s.mtime, s.msg_count, s.first_prompt,
+                s.file_path, s.git_branch, s.pr_number, s.pr_url, s.pr_repo,
+                s.tokens_input, s.tokens_output, s.tokens_cache_read, s.tokens_cache_create,
+                s.agent, s.native_session_id, s.source_group, s.model, s.models_json,
+                s.tool_call_count, s.tool_error_count, s.thinking_tokens, s.wall_clock_ms,
+                s.archived_at,
+                best.rank, best.role, best.message_id, best.match_count,
+                ccsf_recency_score(s.mtime) AS recency"
         .to_string();
+    sql.push_str(&format!(
+        ",
+                1.0 + ccsf_recency_score(s.mtime) * {FRESHNESS_BOOST_WEIGHT} AS freshness_boost
+         FROM best JOIN sessions s ON s.session_id = best.session_id
+         WHERE best.row_num = 1"
+    ));
     let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(q.to_string())];
     if cwd_only {
         sql.push_str(" AND s.cwd = ?");
         bound.push(Box::new(cwd.unwrap_or("").to_string()));
     }
     push_time_range_filter(&mut sql, &mut bound, "s.mtime", time_range);
-    sql.push_str(&format!(
-        "
-         )
-         SELECT session_id, ai_title, cwd, mtime, msg_count, first_prompt, file_path,
-                git_branch, pr_number, pr_url, pr_repo,
-                tokens_input, tokens_output, tokens_cache_read, tokens_cache_create,
-                agent, native_session_id, source_group, model, models_json,
-                tool_call_count, tool_error_count, thinking_tokens, wall_clock_ms,
-                archived_at,
-                rank, role, snippet, recency, 1.0 + recency * {FRESHNESS_BOOST_WEIGHT} AS freshness_boost
-         FROM scored
-         ORDER BY rank ASC, mtime DESC, session_id ASC, turn_index ASC",
-    ));
 
     let mut stmt = conn.prepare(&sql)?;
     let params_iter: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
     let mut rows = stmt.query(params_iter.as_slice())?;
 
-    let mut hits_by_id: HashMap<String, MessageHit> = HashMap::new();
+    let mut hits: Vec<MessageHit> = Vec::new();
     while let Some(r) = rows.next()? {
         let mut hit = map_hit(r)?;
-        let bm25_rank = r.get(COL_MESSAGE_RANK).unwrap_or(0.0);
-        let role: Option<String> = r.get(COL_MESSAGE_ROLE).ok();
-        let snippet: Option<String> = r.get(COL_MESSAGE_SNIPPET).ok();
-        let recency = r.get(COL_MESSAGE_RECENCY).unwrap_or(0.0);
-        let freshness_boost = r.get(COL_MESSAGE_FRESHNESS_BOOST).unwrap_or(1.0);
-        hit.snippet = snippet.clone();
-        hit.snippet_role = role.clone();
-        hits_by_id
-            .entry(hit.session_id.clone())
-            .and_modify(|message_hit| {
-                message_hit.match_count = message_hit.match_count.saturating_add(1);
-                if bm25_rank < message_hit.bm25_rank {
-                    message_hit.bm25_rank = bm25_rank;
-                    message_hit.hit.snippet = snippet.clone();
-                    message_hit.hit.snippet_role = role.clone();
-                }
-            })
-            .or_insert(MessageHit {
-                hit,
-                bm25_rank,
-                match_count: 1,
-                recency,
-                freshness_boost,
-            });
+        hit.snippet_role = r.get(COL_MESSAGE_ROLE).ok();
+        hits.push(MessageHit {
+            hit,
+            bm25_rank: r.get(COL_MESSAGE_RANK).unwrap_or(0.0),
+            message_id: r.get(COL_MESSAGE_ID).unwrap_or(0),
+            match_count: r.get(COL_MESSAGE_MATCH_COUNT).unwrap_or(1),
+            recency: r.get(COL_MESSAGE_RECENCY).unwrap_or(0.0),
+            freshness_boost: r.get(COL_MESSAGE_FRESHNESS_BOOST).unwrap_or(1.0),
+        });
     }
 
-    Ok(hits_by_id.into_values().collect())
+    Ok(hits)
+}
+
+/// Build the FTS snippet for the one best-ranked message of each hit. Done
+/// after paging so `snippet()` runs over the result page instead of every
+/// matching message.
+fn attach_message_snippets(
+    conn: &Connection,
+    q: &str,
+    hits: &mut [Hit],
+    message_ids: &HashMap<String, i64>,
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT snippet(messages_fts, 0, '', '', ' ... ', 64)
+         FROM messages_fts
+         WHERE messages_fts MATCH ?1 AND messages_fts.rowid = ?2",
+    )?;
+
+    for hit in hits {
+        let Some(message_id) = message_ids.get(&hit.session_id) else {
+            continue;
+        };
+        let mut rows = stmt.query(params![q, message_id])?;
+        if let Some(r) = rows.next()? {
+            hit.snippet = r.get(0)?;
+        }
+    }
+
+    Ok(())
 }
 
 fn apply_message_score(hit: &mut Hit, message_hit: &MessageHit) {
@@ -489,7 +547,6 @@ fn apply_message_score(hit: &mut Hit, message_hit: &MessageHit) {
     hit.scores.relevance_score = Some(relevance_score);
     hit.scores.text_search = Some(final_score);
     hit.scores.final_score = Some(final_score);
-    hit.snippet = message_hit.hit.snippet.clone();
     hit.snippet_role = message_hit.hit.snippet_role.clone();
     hit.snippet_message_count = Some(message_hit.match_count);
 }
@@ -546,9 +603,10 @@ const COL_FINAL_SCORE: usize = HIT_COL_COUNT + 5;
 
 const COL_MESSAGE_RANK: usize = HIT_COL_COUNT;
 const COL_MESSAGE_ROLE: usize = HIT_COL_COUNT + 1;
-const COL_MESSAGE_SNIPPET: usize = HIT_COL_COUNT + 2;
-const COL_MESSAGE_RECENCY: usize = HIT_COL_COUNT + 3;
-const COL_MESSAGE_FRESHNESS_BOOST: usize = HIT_COL_COUNT + 4;
+const COL_MESSAGE_ID: usize = HIT_COL_COUNT + 2;
+const COL_MESSAGE_MATCH_COUNT: usize = HIT_COL_COUNT + 3;
+const COL_MESSAGE_RECENCY: usize = HIT_COL_COUNT + 4;
+const COL_MESSAGE_FRESHNESS_BOOST: usize = HIT_COL_COUNT + 5;
 
 fn map_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
     let session_id: String = r.get(0)?;
@@ -861,6 +919,33 @@ mod tests {
 
         assert_eq!(hit.snippet.as_deref(), Some("visible assistant text"));
         assert_eq!(hit.snippet_role.as_deref(), Some("assistant"));
+    }
+
+    #[test]
+    fn recent_messages_returns_newest_first_human_visible_capped() {
+        let conn = open_indexed_db();
+        insert_session(&conn, "s1", "/repo/current", Some("title"), None);
+        insert_message(&conn, "s1", 0, "user", "oldest visible");
+        insert_message(&conn, "s1", 1, "assistant", "middle visible");
+        insert_message(&conn, "s1", 2, "tool", "tool output ignored");
+        insert_message(
+            &conn,
+            "s1",
+            3,
+            "user",
+            "<task-notification><task-id>x</task-id></task-notification>",
+        );
+        insert_message(&conn, "s1", 4, "assistant", "newest visible");
+
+        let messages = recent_messages(&conn, "s1", 2).unwrap();
+
+        assert_eq!(
+            messages,
+            vec![
+                ("assistant".to_string(), "newest visible".to_string()),
+                ("assistant".to_string(), "middle visible".to_string()),
+            ]
+        );
     }
 
     #[test]
